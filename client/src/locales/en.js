@@ -6,6 +6,7 @@ export default {
     orders: 'Orders',
     finance: 'Finance',
     demandForecast: 'Demand Forecast',
+    restocking: 'Restocking',
     companyName: 'Catalyst Components',
     subtitle: 'Inventory Management System'
   },
@@ -204,9 +205,41 @@ export default {
     shipped: 'Shipped',
     processing: 'Processing',
     backordered: 'Backordered',
+    submitted: 'Submitted',
     inStock: 'In Stock',
     lowStock: 'Low Stock',
     adequate: 'Adequate'
+  },
+
+  // Restocking page
+  restocking: {
+    title: 'Restocking',
+    description: 'Set a budget and we\'ll recommend the most urgent items to restock based on demand forecasts.',
+    budget: 'Available Budget',
+    itemsRecommended: 'Items Recommended',
+    totalCost: 'Total Cost',
+    budgetRemaining: 'Budget Remaining',
+    maxLeadTime: 'Max Lead Time',
+    recommendedItems: 'Recommended Items',
+    quantity: 'Quantity',
+    urgencyGap: 'Demand Gap',
+    lineTotal: 'Line Total',
+    leadTime: 'Lead Time',
+    days: 'days',
+    placeOrder: 'Place Order',
+    submitting: 'Submitting...',
+    noRecommendations: 'Budget too low or no items need restocking. Try raising the budget.',
+    orderSubmitted: 'Order {orderNumber} submitted successfully.',
+    viewInOrders: 'View in Orders →'
+  },
+
+  // Orders — Submitted Orders sub-section (restock orders awaiting fulfillment)
+  ordersSubmitted: {
+    sectionTitle: 'Submitted Orders',
+    leadTime: 'Lead Time',
+    expectedDelivery: 'Expected Delivery',
+    daysOut: '{days} days out',
+    noSubmitted: 'No submitted orders yet. Place one from the Restocking tab.'
   },
 
   // Trends
