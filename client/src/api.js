@@ -102,5 +102,20 @@ export const api = {
   async getPurchaseOrderByBacklogItem(backlogItemId) {
     const response = await axios.get(`${API_BASE_URL}/purchase-orders/${backlogItemId}`)
     return response.data
+  },
+
+  // Restocking: ask the server which forecast items to buy given a budget.
+  // Budget is sent as a query param because the endpoint is idempotent (a
+  // pure recommendation; the user has not committed to anything yet).
+  async getRestockingRecommendations(budget) {
+    const response = await axios.get(`${API_BASE_URL}/restocking/recommendations?budget=${budget}`)
+    return response.data
+  },
+
+  // Generic order creation. Restocking submits with status='Submitted' so the
+  // Orders view can render it in its own section.
+  async createOrder(orderData) {
+    const response = await axios.post(`${API_BASE_URL}/orders`, orderData)
+    return response.data
   }
 }

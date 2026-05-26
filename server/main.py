@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
@@ -120,6 +121,65 @@ class CreatePurchaseOrderRequest(BaseModel):
     expected_delivery_date: str
     notes: Optional[str] = None
 
+# -- Restocking feature ------------------------------------------------------
+#
+# Lead time defaults used when a category cannot be sourced from real supplier
+# data. These are demo values — replace with per-supplier SLAs in production.
+LEAD_TIMES_BY_CATEGORY = {
+    "Circuit Boards": 14,
+    "Sensors": 7,
+    "Actuators": 10,
+    "Controllers": 12,
+    "Power Supplies": 9,
+}
+DEFAULT_LEAD_TIME_DAYS = 10  # fallback when SKU prefix is unknown
+
+# Demand-forecast SKUs (WDG-, BRG-, GSK-, etc.) do not overlap with inventory
+# SKUs (PCB-, PSU-, SNR-, etc.) in this dataset. We use the 3-letter prefix to
+# infer a category so lead time + display stay reasonable for non-matching items.
+SKU_PREFIX_TO_CATEGORY = {
+    "PCB": "Circuit Boards",
+    "PSU": "Power Supplies",
+    "SNR": "Sensors",
+    "CTL": "Controllers",
+    "ACT": "Actuators",
+    "MTR": "Actuators",       # Motors behave like actuators for lead-time purposes
+    "VLV": "Actuators",
+    "WDG": "Components",
+    "BRG": "Components",
+    "GSK": "Components",
+    "FLT": "Components",
+    "SPR": "Components",
+    "LED": "Power Supplies",
+    "ULS": "Sensors",
+}
+
+def infer_category(sku: str) -> str:
+    """Best-effort category guess from a SKU like 'WDG-001'."""
+    prefix = sku.split("-", 1)[0] if "-" in sku else sku[:3]
+    return SKU_PREFIX_TO_CATEGORY.get(prefix.upper(), "Components")
+
+def estimate_unit_cost(sku: str, item_name: str) -> float:
+    """
+    Return a unit cost for a forecast item.
+
+    First tries an exact SKU match against inventory (real cost). When the
+    forecast item is not stocked, falls back to a deterministic synthetic price
+    derived from the SKU string so the same item always quotes the same price
+    across UI refreshes — important for a budget-driven recommender.
+    """
+    match = next((i for i in inventory_items if i["sku"] == sku), None)
+    if match:
+        return float(match["unit_cost"])
+
+    # Deterministic synthetic price in the $20–$220 range, seeded by SKU only
+    # (so re-running the recommender with the same budget yields the same plan).
+    seed = sum(ord(c) for c in sku)
+    return round(20 + (seed % 200) + (seed % 17) * 0.13, 2)
+
+def lead_time_for_category(category: str) -> int:
+    return LEAD_TIMES_BY_CATEGORY.get(category, DEFAULT_LEAD_TIME_DAYS)
+
 # API endpoints
 @app.get("/")
 def root():
@@ -226,6 +286,129 @@ def get_category_spending():
 def get_recent_transactions():
     """Get recent transactions"""
     return recent_transactions
+
+class RestockOrderItem(BaseModel):
+    sku: str
+    name: str
+    quantity: int
+    unit_price: float
+
+class CreateOrderRequest(BaseModel):
+    """Payload for POST /api/orders. Restocking submits with status='Submitted'."""
+    items: List[RestockOrderItem]
+    customer: Optional[str] = "Internal Restock"
+    status: Optional[str] = "Submitted"
+    warehouse: Optional[str] = None
+    category: Optional[str] = None
+    notes: Optional[str] = None
+
+@app.get("/api/restocking/recommendations")
+def get_restocking_recommendations(budget: float = 10000.0):
+    """
+    Greedy-by-urgency recommendation against the demand forecast.
+
+    Algorithm:
+      1. urgency_gap = max(0, forecasted_demand - current_demand)
+         (We use current_demand as the on-hand proxy because forecast SKUs are
+         not stocked in the demo inventory. For SKUs that ARE in inventory we
+         could swap in quantity_on_hand; left as a TODO since the demo data
+         doesn't overlap.)
+      2. Sort all items by urgency_gap descending.
+      3. Walk the list; for each item take as many units as the remaining
+         budget can cover (capped at urgency_gap). Items with gap=0 are skipped.
+      4. Return the plan plus rolled-up totals.
+    """
+    if budget is None or budget < 0:
+        raise HTTPException(status_code=400, detail="budget must be non-negative")
+
+    # Build candidates with urgency, cost, category, lead time.
+    candidates = []
+    for f in demand_forecasts:
+        gap = max(0, f["forecasted_demand"] - f["current_demand"])
+        if gap == 0:
+            continue  # nothing to restock for this item
+        unit_cost = estimate_unit_cost(f["item_sku"], f["item_name"])
+        category = infer_category(f["item_sku"])
+        candidates.append({
+            "item_sku": f["item_sku"],
+            "item_name": f["item_name"],
+            "category": category,
+            "trend": f["trend"],
+            "urgency_gap": gap,
+            "unit_cost": unit_cost,
+            "lead_time_days": lead_time_for_category(category),
+        })
+
+    # Most-urgent-first; tie-broken by higher unit_cost so heavier items don't
+    # get crowded out by many cheap small items at the tail of the budget.
+    candidates.sort(key=lambda c: (c["urgency_gap"], c["unit_cost"]), reverse=True)
+
+    remaining = float(budget)
+    plan = []
+    for c in candidates:
+        if remaining < c["unit_cost"]:
+            continue  # cannot afford even one unit
+        max_affordable = int(remaining // c["unit_cost"])
+        qty = min(c["urgency_gap"], max_affordable)
+        if qty <= 0:
+            continue
+        line_total = round(qty * c["unit_cost"], 2)
+        remaining = round(remaining - line_total, 2)
+        plan.append({**c, "recommended_qty": qty, "line_total": line_total})
+
+    total_cost = round(sum(p["line_total"] for p in plan), 2)
+    return {
+        "budget": float(budget),
+        "total_cost": total_cost,
+        "budget_remaining": round(float(budget) - total_cost, 2),
+        "item_count": len(plan),
+        "total_units": sum(p["recommended_qty"] for p in plan),
+        # Lead time for the order = the longest item lead time (the order is
+        # only fully delivered once the slowest item arrives).
+        "max_lead_time_days": max((p["lead_time_days"] for p in plan), default=0),
+        "items": plan,
+    }
+
+@app.post("/api/orders", response_model=Order, status_code=201)
+def create_order(req: CreateOrderRequest):
+    """
+    Create a new order in-memory. Used by the Restocking flow to submit a
+    finalized restocking plan; status defaults to 'Submitted' so the Orders
+    tab can render it in its own section. Persists only until server restart
+    (in-memory data store).
+    """
+    if not req.items:
+        raise HTTPException(status_code=400, detail="order must contain at least one item")
+
+    total_value = round(sum(it.quantity * it.unit_price for it in req.items), 2)
+
+    # Pick a representative category for the order header. Submitted restock
+    # orders typically span categories, but the existing Order shape only
+    # carries one — use the category of the first item's SKU as the label.
+    category = req.category or infer_category(req.items[0].sku)
+    lead_time = max(lead_time_for_category(infer_category(it.sku)) for it in req.items)
+
+    now = datetime.now()
+    expected = now + timedelta(days=lead_time)
+
+    # Generate the next order_number by counting existing orders. Sufficient
+    # for a single-process demo; in production this would be a DB sequence.
+    next_seq = len(orders) + 1
+    new_order = {
+        "id": str(next_seq),
+        "order_number": f"ORD-{now.year}-RST-{next_seq:04d}",
+        "customer": req.customer or "Internal Restock",
+        "items": [it.model_dump() for it in req.items],
+        "status": req.status or "Submitted",
+        "warehouse": req.warehouse or "Central Distribution",
+        "category": category,
+        "order_date": now.strftime("%Y-%m-%dT%H:%M:%S"),
+        "expected_delivery": expected.strftime("%Y-%m-%dT%H:%M:%S"),
+        "total_value": total_value,
+        "actual_delivery": None,
+    }
+    orders.append(new_order)  # mutate in-memory store — lost on restart
+    return new_order
 
 @app.get("/api/reports/quarterly")
 def get_quarterly_reports():
